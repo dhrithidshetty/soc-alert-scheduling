@@ -1,35 +1,39 @@
-"""
-A* Search agent — SPT with urgency override — DETERMINISTIC FINAL
-"""
-from typing import List, Optional
-from datetime import datetime
+"""Greedy urgency policy using wait time, severity, and estimated duration."""
+
 from src.agents.base_agent import BaseAgent
-from src.utils.alert_objects import Alert
-
-SLA_MAP    = {'Critical': 240, 'High': 360, 'Medium': 480, 'Low': 600}
-SEV_WEIGHT = {'Critical': 4.0, 'High': 3.0, 'Medium': 2.0, 'Low': 1.0}
+from src.config.settings import SEVERITY_WEIGHTS, SLA_THRESHOLDS
 
 
-class AStarAgent(BaseAgent):
+class GreedyUrgencyAgent(BaseAgent):
     def __init__(self):
-        super().__init__("A* Search")
+        super().__init__("Greedy urgency")
 
-    def _heuristic(self, alert: Alert, current_time: datetime) -> float:
-        wait_min  = alert.calculate_wait_time(current_time)
-        remaining = SLA_MAP.get(alert.severity, 480) - wait_min
-        inv       = max(alert.investigation_time, 1)
-        sw        = SEV_WEIGHT.get(alert.severity, 2.0)
+    def _score(self, alert, current_time):
+        wait = alert.calculate_wait_time(current_time)
+        remaining = SLA_THRESHOLDS.get(alert.severity, 480) - wait
+        duration = max(alert.investigation_time, 1)
+        weight = SEVERITY_WEIGHTS.get(alert.severity, 2.0)
+
         if remaining <= 0:
-            return 1e8 / inv
-        g_cost = 1e4 * sw / inv
-        if remaining < 60:    h_cost = 1e6 * sw / remaining
-        elif remaining < 120: h_cost = 5e4 * sw / remaining
-        elif remaining < 240: h_cost = 1e3 * sw / remaining
-        else:                 h_cost = 0
-        return g_cost + h_cost
+            return 1e8 / duration
+        if remaining < 60:
+            urgency = 1e6
+        elif remaining < 120:
+            urgency = 5e4
+        elif remaining < 240:
+            urgency = 1e3
+        else:
+            urgency = 0
 
-    def choose_next_alert(self, backlog: List[Alert],
-                          current_time: datetime) -> Optional[Alert]:
-        if not backlog:
-            return None
-        return max(backlog, key=lambda a: self._heuristic(a, current_time))
+        return 1e4 * weight / duration + urgency * weight / remaining
+
+    def choose_next_alert(self, backlog, current_time):
+        return max(
+            backlog,
+            key=lambda alert: self._score(alert, current_time),
+            default=None,
+        )
+
+
+# Older imports can still instantiate the renamed heuristic.
+AStarAgent = GreedyUrgencyAgent

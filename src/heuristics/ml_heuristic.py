@@ -1,125 +1,96 @@
-"""
-ML-based heuristic functions for alert prioritization
-"""
-import numpy as np
-from typing import Dict, Any
+"""Optional alert-priority scoring. The benchmark uses its rule-based agents."""
+
+import math
 import pickle
 from pathlib import Path
 
+import numpy as np
+
+
+FEATURE_ORDER = [
+    "severity_critical",
+    "severity_high",
+    "severity_medium",
+    "severity_low",
+    "wait_hours",
+    "investigation_time",
+    "risk_high",
+    "is_attack",
+    "hour_of_day",
+    "day_of_week",
+]
+
 
 class MLHeuristic:
-    """Machine learning heuristic for alert scoring"""
-    
-    def __init__(self, model_path: str = None):
+    def __init__(self, model_path=None):
         self.model = None
         self.feature_scaler = None
-        
-        if model_path and Path(model_path).exists():
+        self.model_type = "rule_based"
+
+        if model_path is not None:
             self.load_model(model_path)
-        else:
-            self._initialize_simple_model()
-    
-    def _initialize_simple_model(self):
-        """Initialize simple rule-based model if no ML model is available"""
-        self.model_type = 'rule_based'
-    
-    def predict_priority(self, features: Dict[str, Any]) -> float:
-        """Predict priority score for an alert"""
-        
-        if self.model_type == 'rule_based':
+
+    def predict_priority(self, features):
+        if self.model is None:
             return self._rule_based_prediction(features)
-        else:
-            # For actual ML model
-            return self._ml_prediction(features)
-    
-    def _rule_based_prediction(self, features: Dict[str, Any]) -> float:
-        """Rule-based priority prediction"""
-        score = 0
-        
-        # Severity contribution
-        if features.get('severity_critical', 0) == 1:
-            score += 100
-        elif features.get('severity_high', 0) == 1:
-            score += 70
-        elif features.get('severity_medium', 0) == 1:
-            score += 40
-        elif features.get('severity_low', 0) == 1:
-            score += 15
-        
-        # Wait time bonus (exponential)
-        wait_hours = features.get('wait_hours', 0)
-        score += min(np.exp(wait_hours * 0.7) * 15, 50)
-        
-        # Investigation time penalty
-        inv_time = features.get('investigation_time', 30)
-        score -= inv_time * 0.4
-        
-        # Risk bonus
-        if features.get('risk_high', 0) == 1:
+
+        matrix = np.array(
+            [[float(features.get(name, 0)) for name in FEATURE_ORDER]],
+            dtype=float,
+        )
+
+        if self.feature_scaler is not None:
+            matrix = self.feature_scaler.transform(matrix)
+
+        result = np.asarray(self.model.predict(matrix), dtype=float)
+        if result.size != 1 or not np.isfinite(result).all():
+            raise ValueError("Expected one finite priority prediction.")
+
+        return float(result.reshape(-1)[0])
+
+    def _rule_based_prediction(self, features):
+        score = next(
+            (
+                weight
+                for name, weight in zip(FEATURE_ORDER[:4], [100, 70, 40, 15])
+                if features.get(name) == 1
+            ),
+            0,
+        )
+
+        wait_hours = max(0, float(features.get("wait_hours", 0)))
+        limit = math.log(50 / 15)
+        score += 15 * math.exp(min(wait_hours * 0.7, limit))
+        score -= 0.4 * float(features.get("investigation_time", 30))
+
+        if features.get("risk_high") == 1:
             score += 25
-        
-        # Attack bonus
-        if features.get('is_attack', 0) == 1:
+        if features.get("is_attack") == 1:
             score += 20
-        
-        # Time of day adjustment (higher priority during business hours)
-        hour = features.get('hour_of_day', 12)
-        if 9 <= hour <= 17:  # Business hours
+        if 9 <= float(features.get("hour_of_day", 12)) <= 17:
             score *= 1.1
-        
-        return score
-    
-    def _ml_prediction(self, features: Dict[str, Any]) -> float:
-        """ML model prediction"""
-        # Convert features to array
-        feature_vector = self._extract_feature_vector(features)
-        
-        if self.feature_scaler:
-            feature_vector = self.feature_scaler.transform([feature_vector])[0]
-        
-        # Predict (placeholder - would use actual model)
-        prediction = np.random.normal(50, 20)  # Placeholder
-        
-        return float(prediction)
-    
-    def _extract_feature_vector(self, features: Dict[str, Any]) -> np.ndarray:
-        """Extract feature vector from features dict"""
-        # Define feature order
-        feature_order = [
-            'severity_critical',
-            'severity_high',
-            'severity_medium',
-            'severity_low',
-            'wait_hours',
-            'investigation_time',
-            'risk_high',
-            'is_attack',
-            'hour_of_day',
-            'day_of_week'
-        ]
-        
-        return np.array([features.get(f, 0) for f in feature_order])
-    
-    def load_model(self, model_path: str):
-        """Load trained ML model"""
-        try:
-            with open(model_path, 'rb') as f:
-                data = pickle.load(f)
-                self.model = data['model']
-                self.feature_scaler = data.get('scaler', None)
-                self.model_type = 'ml'
-            print(f"Loaded ML model from {model_path}")
-        except Exception as e:
-            print(f"Error loading ML model: {e}")
-            self._initialize_simple_model()
-    
-    def save_model(self, model_path: str):
-        """Save trained ML model"""
-        if self.model:
-            data = {
-                'model': self.model,
-                'scaler': self.feature_scaler
-            }
-            with open(model_path, 'wb') as f:
-                pickle.dump(data, f)
-            print(f"Saved ML model to {model_path}")
+
+        return float(score)
+
+    def load_model(self, model_path):
+        # Pickle files must come from a trusted source.
+        with Path(model_path).open("rb") as stream:
+            data = pickle.load(stream)
+
+        model = data["model"]
+        if not callable(getattr(model, "predict", None)):
+            raise ValueError("The artifact must contain a model with predict().")
+
+        self.model = model
+        self.feature_scaler = data.get("scaler")
+        self.model_type = "ml"
+
+    def save_model(self, model_path):
+        if self.model is None:
+            raise RuntimeError("Load a trained model before saving an artifact.")
+
+        with Path(model_path).open("wb") as stream:
+            pickle.dump(
+                {"model": self.model, "scaler": self.feature_scaler},
+                stream,
+            )
